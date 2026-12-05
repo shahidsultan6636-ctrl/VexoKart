@@ -15,9 +15,15 @@ import {
   Tag,
   Settings,
   ShoppingBag,
+  FileSpreadsheet,
+  RotateCcw,
+  BarChart3,
 } from 'lucide-react';
 import { AdminCouponsAndSettings } from './AdminCouponsAndSettings';
 import { AdminShippingConsole } from './AdminShippingConsole';
+import { AdminGstInvoices } from './AdminGstInvoices';
+import { AdminReturnsAndRefunds } from './AdminReturnsAndRefunds';
+import { AdminAnalyticsDashboard } from './AdminAnalyticsDashboard';
 import type {
   CategoryItem,
   InventoryRecord,
@@ -34,7 +40,7 @@ interface AdminDashboardProps {
   onCatalogChanged: () => void;
 }
 
-type AdminSection = 'products' | 'inventory' | 'categories' | 'coupons' | 'settings' | 'orders' | 'rls';
+type AdminSection = 'analytics' | 'products' | 'inventory' | 'categories' | 'coupons' | 'settings' | 'orders' | 'returns' | 'gst' | 'rls';
 
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   accessToken,
@@ -81,6 +87,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [pLowThreshold, setPLowThreshold] = useState('5');
   const [pStatus, setPStatus] = useState<ProductStatus>('published');
   const [pFeatured, setPFeatured] = useState(false);
+  const [pFragile, setPFragile] = useState(false);
   const [pImages, setPImages] = useState<ProductImageItem[]>([]);
   const [pVariants, setPVariants] = useState<ProductVariantItem[]>([]);
   const [uploadingImage, setUploadingImage] = useState(false);
@@ -171,6 +178,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setPLowThreshold('5');
     setPStatus('published');
     setPFeatured(false);
+    setPFragile(false);
     setPImages([]);
     setPVariants([]);
     setFormMsg(null);
@@ -196,6 +204,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setPLowThreshold(String(prod.low_stock_threshold ?? 5));
     setPStatus(prod.status);
     setPFeatured(prod.is_featured);
+    setPFragile(
+      Boolean(prod.is_fragile) ||
+        (prod.keywords || []).some((k) => k.trim().toLowerCase() === 'fragile')
+    );
     setPImages(prod.images || []);
     setPVariants(prod.variants || []);
     setFormMsg(null);
@@ -295,6 +307,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         lowStockThreshold: Number(pLowThreshold),
         status: pStatus,
         isFeatured: pFeatured,
+        isFragile: pFragile,
         images: pImages,
         variants: pVariants,
       };
@@ -464,12 +477,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       <div className="flex items-center gap-1.5 p-1 bg-zinc-200/70 rounded-xl overflow-x-auto">
         {(
           [
+            { id: 'analytics', label: 'Analytics & BI', Icon: BarChart3 },
             { id: 'products', label: 'Products', Icon: Package },
             { id: 'inventory', label: 'Inventory', Icon: Boxes },
             { id: 'categories', label: 'Categories', Icon: FolderTree },
             { id: 'coupons', label: 'Coupons', Icon: Tag },
             { id: 'settings', label: 'Delivery & Pay', Icon: Settings },
             { id: 'orders', label: 'Orders & Shipping', Icon: ShoppingBag },
+            { id: 'returns', label: 'Returns & Refunds', Icon: RotateCcw },
+            { id: 'gst', label: 'GST & Invoices', Icon: FileSpreadsheet },
             { id: 'rls', label: 'RLS Check', Icon: ShieldCheck },
           ] as const
         ).map(({ id, label, Icon }) => (
@@ -872,15 +888,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 ))}
               </div>
 
-              <label className="flex items-center gap-2 text-sm text-[#18181B]">
-                <input
-                  type="checkbox"
-                  checked={pFeatured}
-                  onChange={(e) => setPFeatured(e.target.checked)}
-                  className="w-4 h-4 accent-[#18181B]"
-                />
-                <span>Feature this product on VexoKart Homepage</span>
-              </label>
+              <div className="flex flex-wrap items-center gap-6">
+                <label className="flex items-center gap-2 text-sm text-[#18181B] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={pFeatured}
+                    onChange={(e) => setPFeatured(e.target.checked)}
+                    className="w-4 h-4 accent-[#18181B]"
+                  />
+                  <span>Feature this product on VexoKart Homepage</span>
+                </label>
+
+                <label className="flex items-center gap-2 text-sm text-[#18181B] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={pFragile}
+                    onChange={(e) => setPFragile(e.target.checked)}
+                    className="w-4 h-4 accent-[#18181B]"
+                  />
+                  <span>Mark as Fragile (Print FRAGILE warning &amp; icon on shipping labels)</span>
+                </label>
+              </div>
 
               {formMsg && (
                 <p className={`text-xs ${formMsg.type === 'ok' ? 'text-emerald-700' : 'text-red-700'}`}>
@@ -1228,6 +1256,29 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         <AdminShippingConsole
           accessToken={accessToken}
           onOrdersUpdated={loadAdminData}
+        />
+      )}
+
+      {/* SECTION: GST & INVOICE MANAGEMENT */}
+      {section === 'gst' && (
+        <AdminGstInvoices
+          accessToken={accessToken}
+          onUpdated={loadAdminData}
+        />
+      )}
+
+      {/* SECTION: RETURNS, CANCELLATIONS & REFUNDS */}
+      {section === 'returns' && (
+        <AdminReturnsAndRefunds
+          accessToken={accessToken}
+          onUpdated={loadAdminData}
+        />
+      )}
+
+      {/* SECTION: ADVANCED ANALYTICS & BUSINESS INTELLIGENCE */}
+      {section === 'analytics' && (
+        <AdminAnalyticsDashboard
+          accessToken={accessToken}
         />
       )}
     </div>

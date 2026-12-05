@@ -26,10 +26,26 @@ import { createAdminRouter, syncAdminPromotion } from './src/server/adminRoutes.
 import { createCartAndCheckoutRouter } from './src/server/cartAndCheckoutRoutes.js';
 import { createShippingRouter } from './src/server/shippingRoutes.js';
 import {
+  createReturnsRouter,
+  createAdminReturnsRouter,
+  createAdminCancellationsRouter,
+} from './src/server/returnsRoutes.js';
+import { createAnalyticsRouter } from './src/server/analyticsRoutes.js';
+import { createLegalAndSeoRouter } from './src/server/legalAndSeoRoutes.js';
+import {
   isShiprocketConfigured,
   logShippingApiCall,
   mapShiprocketStatus,
+  parseIsoDateOrNull,
 } from './src/server/shiprocketService.js';
+import {
+  fetchRazorpayPaymentApi,
+  finalizeVerifiedRazorpayOrder,
+  getRazorpayMode,
+  isRazorpayConfigured,
+  verifyRazorpayWebhookSignature,
+} from './src/server/razorpayService.js';
+import { recordInvoiceCancellationOrCreditNote } from './src/server/gstInvoiceService.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -51,32 +67,38 @@ function extractBearerToken(req: Request): string | null {
 }
 
 async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
-  if (!isSupabaseConfigured()) {
-    return res.status(503).json({
-      error: 'Authentication requires Supabase configuration (SUPABASE_URL and SUPABASE_ANON_KEY).',
-      code: 'SUPABASE_NOT_CONFIGURED',
-    });
-  }
+  try {
+    if (!isSupabaseConfigured()) {
+      return res.status(503).json({
+        error: 'Authentication requires Supabase configuration (SUPABASE_URL and SUPABASE_ANON_KEY).',
+        code: 'SUPABASE_NOT_CONFIGURED',
+      });
+    }
 
-  const token = extractBearerToken(req);
-  if (!token) {
-    return res.status(401).json({ error: 'Authentication required. Please sign in.' });
-  }
+    const token = extractBearerToken(req);
+    if (!token) {
+      return res.status(401).json({ error: 'Authentication required. Please sign in.' });
+    }
 
-  const anon = createAnonSupabaseClient();
-  if (!anon) {
-    return res.status(503).json({ error: 'Supabase client unavailable.', code: 'SUPABASE_NOT_CONFIGURED' });
-  }
+    const anon = createAnonSupabaseClient();
+    if (!anon) {
+      return res.status(503).json({ error: 'Supabase client unavailable.', code: 'SUPABASE_NOT_CONFIGURED' });
+    }
 
-  const { data, error } = await anon.auth.getUser(token);
-  if (error || !data?.user) {
-    return res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
-  }
+    const { data, error } = await anon.auth.getUser(token);
+    if (error || !data?.user) {
+      return res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
+    }
 
-  req.accessToken = token;
-  req.userId = data.user.id;
-  req.userEmail = data.user.email ?? undefined;
-  return next();
+    req.accessToken = token;
+    req.userId = data.user.id;
+    req.userEmail = data.user.email ?? undefined;
+    return next();
+  } catch (err: any) {
+    console.error('[requireAuth error]', err?.message || err);
+    if (res.headersSent) return;
+    return res.status(502).json({ error: 'Authentication verification failed. Please retry.' });
+  }
 }
 
 function hydrateProductRow(p: any) {
@@ -132,51 +154,120 @@ async function startServer() {
       }
       const signature = String(req.headers['x-razorpay-signature'] || '');
       const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from(JSON.stringify(req.body || {}));
-      const expected = crypto.createHmac('sha256', webhookSecret).update(rawBody).digest('hex');
 
-      const valid =
-        signature.length === expected.length &&
-        crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(signature));
-
-      if (!valid) {
+      if (!verifyRazorpayWebhookSignature(rawBody, signature, webhookSecret)) {
         return res.status(401).json({ error: 'Invalid webhook signature.' });
       }
 
       try {
         const event = JSON.parse(rawBody.toString('utf8'));
+        const eventType = String(event?.event || '');
         const paymentEntity = event?.payload?.payment?.entity;
+        const refundEntity = event?.payload?.refund?.entity;
         const serviceClient = createServiceSupabaseClient();
 
         if (serviceClient && paymentEntity?.order_id) {
-          if (event.event === 'payment.captured') {
-            const { data: pmt } = await serviceClient
-              .from('payments')
-              .select('id, order_id, status')
-              .eq('provider_order_id', paymentEntity.order_id)
-              .maybeSingle();
+          const rzpOrderId = sanitizeText(paymentEntity.order_id, 100);
+          const rzpPaymentId = sanitizeText(paymentEntity.id, 100);
 
-            if (pmt && pmt.status !== 'captured') {
-              await serviceClient
-                .from('payments')
-                .update({
-                  status: 'captured',
-                  provider_payment_id: paymentEntity.id,
-                  method_detail: paymentEntity.method || 'Razorpay Webhook',
-                  verified_at: new Date().toISOString(),
-                  raw_payload: event,
-                })
-                .eq('id', pmt.id);
+          const { data: pmt } = await serviceClient
+            .from('payments')
+            .select('id, order_id, status, raw_payload, orders (id, payment_status, total_amount)')
+            .eq('provider_order_id', rzpOrderId)
+            .maybeSingle();
 
-              await serviceClient
-                .from('orders')
-                .update({ payment_status: 'paid', status: 'confirmed' })
-                .eq('id', pmt.order_id);
+          if (pmt) {
+            if (eventType === 'payment.captured' || eventType === 'order.paid') {
+              if (pmt.status !== 'captured' || (pmt.orders as any)?.payment_status !== 'paid') {
+                let authoritativePayment = paymentEntity;
+                if (isRazorpayConfigured() && rzpPaymentId) {
+                  const liveFetch = await fetchRazorpayPaymentApi(rzpPaymentId);
+                  if (liveFetch.ok) authoritativePayment = liveFetch.data;
+                }
+                await finalizeVerifiedRazorpayOrder({
+                  orderId: pmt.order_id,
+                  paymentRowId: pmt.id,
+                  razorpayOrderId: rzpOrderId,
+                  razorpayPaymentId: rzpPaymentId,
+                  verifiedPayment: authoritativePayment,
+                  source: 'webhook',
+                });
+              }
+            } else if (eventType === 'payment.failed') {
+              const orderObj = pmt.orders as any;
+              if (orderObj?.payment_status !== 'paid' && pmt.status !== 'captured') {
+                const prevRaw =
+                  pmt.raw_payload && typeof pmt.raw_payload === 'object' ? pmt.raw_payload : {};
+                const failReason =
+                  sanitizeText(paymentEntity.error_description || paymentEntity.error_reason, 200) ||
+                  'Payment failed (webhook confirmation).';
+                await serviceClient
+                  .from('payments')
+                  .update({
+                    status: 'failed',
+                    ...(rzpPaymentId ? { provider_payment_id: rzpPaymentId } : {}),
+                    method_detail: 'Razorpay Payment Failed',
+                    raw_payload: {
+                      ...prevRaw,
+                      failure_reason: failReason,
+                      razorpay_status: 'failed',
+                      updated_at: new Date().toISOString(),
+                    },
+                  })
+                  .eq('id', pmt.id)
+                  .neq('status', 'captured');
+
+                await serviceClient
+                  .from('orders')
+                  .update({ payment_status: 'failed' })
+                  .eq('id', pmt.order_id)
+                  .neq('payment_status', 'paid');
+              }
             }
-          } else if (event.event === 'payment.failed') {
+          }
+        }
+
+        if (serviceClient && refundEntity?.payment_id && (eventType === 'refund.created' || eventType === 'refund.processed')) {
+          const { data: pmt } = await serviceClient
+            .from('payments')
+            .select('id, order_id, amount, raw_payload')
+            .eq('provider_payment_id', sanitizeText(refundEntity.payment_id, 100))
+            .maybeSingle();
+          if (pmt) {
+            const refundRupees = Number(refundEntity.amount || 0) / 100;
+            const isFull = refundRupees >= Number(pmt.amount || 0);
+            const nextRefundStatus =
+              eventType === 'refund.processed'
+                ? isFull
+                  ? 'refunded'
+                  : 'partially_refunded'
+                : 'refund_processing';
+            const prevRaw =
+              pmt.raw_payload && typeof pmt.raw_payload === 'object' ? pmt.raw_payload : {};
+
             await serviceClient
               .from('payments')
-              .update({ status: 'failed', raw_payload: event })
-              .eq('provider_order_id', paymentEntity.order_id);
+              .update({
+                ...(eventType === 'refund.processed' && isFull ? { status: 'refunded' } : {}),
+                raw_payload: {
+                  ...prevRaw,
+                  refund_tracking: {
+                    status: nextRefundStatus,
+                    amount: refundRupees,
+                    reference: sanitizeText(refundEntity.id, 80),
+                    notes: `Synced from Razorpay webhook (${eventType})`,
+                    updated_at: new Date().toISOString(),
+                  },
+                },
+              })
+              .eq('id', pmt.id);
+
+            if (eventType === 'refund.processed') {
+              await serviceClient
+                .from('orders')
+                .update({ payment_status: isFull ? 'refunded' : 'partially_refunded' })
+                .eq('id', pmt.order_id);
+            }
           }
         }
       } catch {
@@ -227,6 +318,14 @@ async function startServer() {
       try {
         const payload = JSON.parse(rawBody.toString('utf8'));
         const awb = sanitizeText(payload?.awb || payload?.awb_code, 80);
+        const srShipmentId = sanitizeText(
+          payload?.shipment_id ? String(payload.shipment_id) : '',
+          80
+        );
+        const srOrderId = sanitizeText(
+          payload?.sr_order_id || payload?.order_id ? String(payload?.sr_order_id || payload?.order_id) : '',
+          80
+        );
         const rawStatus = sanitizeText(
           payload?.current_status || payload?.shipment_status || payload?.status,
           80
@@ -234,21 +333,42 @@ async function startServer() {
         const srStatusId = Number(payload?.current_status_id || payload?.shipment_status_id || 0);
         const serviceClient = createServiceSupabaseClient();
 
-        if (serviceClient && awb) {
-          const { data: shipment } = await serviceClient
-            .from('shipments')
-            .select('id, order_id, courier_name, status')
-            .eq('awb_code', awb)
-            .maybeSingle();
+        if (serviceClient && (awb || srShipmentId || srOrderId)) {
+          let shipment: any = null;
+          if (awb) {
+            const { data } = await serviceClient
+              .from('shipments')
+              .select('id, order_id, courier_name, status, tracking_url, estimated_delivery_date')
+              .eq('awb_code', awb)
+              .maybeSingle();
+            shipment = data;
+          }
+          if (!shipment && srShipmentId) {
+            const { data } = await serviceClient
+              .from('shipments')
+              .select('id, order_id, courier_name, status, tracking_url, estimated_delivery_date')
+              .eq('provider_shipment_id', srShipmentId)
+              .maybeSingle();
+            shipment = data;
+          }
+          if (!shipment && srOrderId) {
+            const { data } = await serviceClient
+              .from('shipments')
+              .select('id, order_id, courier_name, status, tracking_url, estimated_delivery_date')
+              .eq('provider_order_id', srOrderId)
+              .maybeSingle();
+            shipment = data;
+          }
 
           if (shipment) {
             const mapped = mapShiprocketStatus(rawStatus, srStatusId);
+            const parsedEtd = parseIsoDateOrNull(payload?.etd);
             await serviceClient
               .from('shipments')
               .update({
                 status: mapped.shipmentStatus,
-                tracking_url: payload?.tracking_url || undefined,
-                estimated_delivery_date: payload?.etd ? new Date(payload.etd).toISOString() : undefined,
+                tracking_url: payload?.tracking_url || shipment.tracking_url || undefined,
+                estimated_delivery_date: parsedEtd || shipment.estimated_delivery_date || undefined,
                 raw_response: payload,
               })
               .eq('id', shipment.id);
@@ -270,34 +390,61 @@ async function startServer() {
                 order_id: ord.id,
                 channel: 'in_app',
                 title: `Order ${ord.order_number}: ${mapped.displayLabel}`,
-                message: `Shipment ${awb} update: ${rawStatus || mapped.displayLabel}.`,
+                message: `Shipment ${awb || srShipmentId} update: ${rawStatus || mapped.displayLabel}.`,
                 status: 'sent',
                 sent_at: new Date().toISOString(),
               });
+
+              if (
+                mapped.orderStatus === 'rto' ||
+                mapped.orderStatus === 'returned' ||
+                mapped.orderStatus === 'cancelled'
+              ) {
+                try {
+                  await recordInvoiceCancellationOrCreditNote({
+                    orderId: ord.id,
+                    reason: `Webhook ${mapped.displayLabel}: ${rawStatus || mapped.orderStatus}`,
+                    issueCreditNote: true,
+                  });
+                } catch {
+                  // Non-fatal
+                }
+              }
             }
 
             const scans = Array.isArray(payload?.scans) ? payload.scans : [];
-            if (scans.length > 0) {
-              const latest = scans[0];
+            const latest = scans[0] || null;
+            const evLocation = sanitizeText(
+              latest?.location || payload?.current_city || payload?.location,
+              120
+            ) || null;
+            const evDesc =
+              sanitizeText(latest?.activity || rawStatus, 240) || mapped.displayLabel;
+            const evTime =
+              parseIsoDateOrNull(latest?.date || payload?.current_timestamp) ||
+              new Date().toISOString();
+
+            const { data: existingEvents } = await serviceClient
+              .from('shipment_events')
+              .select('id, event_status, description, event_time')
+              .eq('shipment_id', shipment.id)
+              .limit(20);
+
+            const duplicate = (existingEvents ?? []).some(
+              (ev: any) =>
+                ev.event_status === mapped.displayLabel &&
+                (ev.description || '') === evDesc &&
+                ev.event_time === evTime
+            );
+
+            if (!duplicate) {
               await serviceClient.from('shipment_events').insert({
                 shipment_id: shipment.id,
                 order_id: shipment.order_id,
                 event_status: mapped.displayLabel,
-                location: sanitizeText(latest?.location, 120) || null,
-                description: sanitizeText(latest?.activity || rawStatus, 240) || mapped.displayLabel,
-                event_time: latest?.date ? new Date(latest.date).toISOString() : new Date().toISOString(),
-                raw_payload: payload,
-              });
-            } else {
-              await serviceClient.from('shipment_events').insert({
-                shipment_id: shipment.id,
-                order_id: shipment.order_id,
-                event_status: mapped.displayLabel,
-                location: sanitizeText(payload?.current_city || payload?.location, 120) || null,
-                description: rawStatus || mapped.displayLabel,
-                event_time: payload?.current_timestamp
-                  ? new Date(payload.current_timestamp).toISOString()
-                  : new Date().toISOString(),
+                location: evLocation,
+                description: evDesc,
+                event_time: evTime,
                 raw_payload: payload,
               });
             }
@@ -308,7 +455,7 @@ async function startServer() {
               method: 'POST',
               httpStatus: 200,
               success: true,
-              requestSummary: { awb, rawStatus, srStatusId },
+              requestSummary: { awb, srShipmentId, rawStatus, srStatusId },
               responseSummary: { mappedStatus: mapped.orderStatus },
               durationMs: Date.now() - startedAt,
             });
@@ -333,10 +480,12 @@ async function startServer() {
     res.json({
       ok: true,
       service: 'vexokart',
-      phase: 4,
+      phase: 6,
       supabaseConfigured: isSupabaseConfigured(),
-      razorpayConfigured: Boolean(process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET),
+      razorpayConfigured: isRazorpayConfigured(),
+      razorpayMode: getRazorpayMode(),
       shiprocketConfigured: isShiprocketConfigured(),
+      gstInvoicingEnabled: true,
       timestamp: new Date().toISOString(),
     });
   });
@@ -347,15 +496,17 @@ async function startServer() {
     let supabaseSchemaReady = false;
     let storageBucketReady = false;
     let categories = CANONICAL_CATEGORIES;
-    let settings = DEFAULT_STORE_SETTINGS;
+    let settings: any = DEFAULT_STORE_SETTINGS;
     let products: any[] = [];
+    let banners: any[] = [];
+    let bestSellerIds: string[] = [];
 
     if (supabaseConfigured) {
       const client = createAnonSupabaseClient();
       const service = createServiceSupabaseClient();
       if (client) {
         try {
-          const [catRes, setRes, prodRes] = await Promise.all([
+          const [catRes, setRes, prodRes, bannerRes] = await Promise.all([
             client
               .from('categories')
               .select('id, name, slug, parent_id, description, image_url, sort_order, is_active')
@@ -363,9 +514,7 @@ async function startServer() {
               .order('sort_order', { ascending: true }),
             client
               .from('store_settings')
-              .select(
-                'store_name, tagline, delivery_fee, free_delivery_threshold, cod_enabled, online_payment_enabled, support_phone, support_email'
-              )
+              .select('*')
               .limit(1)
               .maybeSingle(),
             client
@@ -381,6 +530,11 @@ async function startServer() {
               .order('is_featured', { ascending: false })
               .order('created_at', { ascending: false })
               .limit(48),
+            client
+              .from('banners')
+              .select('id, title, subtitle, image_url, target_url, placement, sort_order, is_active, starts_at, ends_at')
+              .eq('is_active', true)
+              .order('sort_order', { ascending: true }),
           ]);
 
           if (!catRes.error) {
@@ -390,15 +544,63 @@ async function startServer() {
             }
           }
           if (!setRes.error && setRes.data) {
-            settings = setRes.data;
+            settings = {
+              store_name: setRes.data.store_name ?? DEFAULT_STORE_SETTINGS.store_name,
+              tagline: setRes.data.tagline ?? DEFAULT_STORE_SETTINGS.tagline,
+              delivery_fee: Number(setRes.data.delivery_fee ?? DEFAULT_STORE_SETTINGS.delivery_fee),
+              free_delivery_threshold: Number(
+                setRes.data.free_delivery_threshold ?? DEFAULT_STORE_SETTINGS.free_delivery_threshold
+              ),
+              cod_enabled: setRes.data.cod_enabled !== false,
+              online_payment_enabled: Boolean(setRes.data.online_payment_enabled),
+              support_phone: setRes.data.support_phone ?? null,
+              support_email: setRes.data.support_email ?? null,
+              return_window_days: Number(setRes.data.return_window_days ?? 7),
+              social_links:
+                setRes.data.social_links && typeof setRes.data.social_links === 'object'
+                  ? setRes.data.social_links
+                  : null,
+            };
           }
           if (!prodRes.error && prodRes.data) {
             products = prodRes.data.map(hydrateProductRow);
           }
+          if (!bannerRes.error && Array.isArray(bannerRes.data)) {
+            const nowMs = Date.now();
+            banners = bannerRes.data.filter((b: any) => {
+              const startOk = !b.starts_at || new Date(b.starts_at).getTime() <= nowMs;
+              const endOk = !b.ends_at || new Date(b.ends_at).getTime() >= nowMs;
+              return startOk && endOk;
+            });
+          }
 
           if (service) {
-            const { data: buckets } = await service.storage.listBuckets();
+            const [{ data: buckets }, { data: realOrderRows }] = await Promise.all([
+              service.storage.listBuckets(),
+              service
+                .from('orders')
+                .select('id, status, order_items (product_id, quantity)')
+                .not('status', 'in', '("cancelled","rto","returned")')
+                .limit(200),
+            ]);
             storageBucketReady = Boolean(buckets?.some((b) => b.id === 'product-images'));
+
+            if (Array.isArray(realOrderRows) && realOrderRows.length > 0) {
+              const qtyMap = new Map<string, number>();
+              for (const ord of realOrderRows as any[]) {
+                for (const item of ord.order_items ?? []) {
+                  if (item?.product_id) {
+                    qtyMap.set(
+                      item.product_id,
+                      (qtyMap.get(item.product_id) || 0) + Math.max(1, Number(item.quantity || 1))
+                    );
+                  }
+                }
+              }
+              bestSellerIds = Array.from(qtyMap.entries())
+                .sort((a, b) => b[1] - a[1])
+                .map(([pid]) => pid);
+            }
           }
         } catch {
           supabaseSchemaReady = false;
@@ -410,13 +612,62 @@ async function startServer() {
       settings,
       categories,
       products,
+      banners,
+      bestSellerIds,
       integrationStatus: {
         supabaseConfigured,
         supabaseSchemaReady,
         storageBucketReady,
-        razorpayConfigured: Boolean(process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET),
-        shiprocketConfigured: Boolean(process.env.SHIPROCKET_EMAIL && process.env.SHIPROCKET_PASSWORD),
+        razorpayConfigured: isRazorpayConfigured(),
+        razorpayMode: getRazorpayMode(),
+        shiprocketConfigured: isShiprocketConfigured(),
       },
+    });
+  });
+
+  // Real Promotional Newsletter Signup (never fakes success)
+  app.post('/api/newsletter/subscribe', authRateLimit, async (req, res) => {
+    if (!isSupabaseConfigured()) {
+      return res.status(503).json({
+        error: 'Newsletter subscriptions require active Supabase configuration.',
+      });
+    }
+
+    const email = sanitizeText(req.body?.email, 120).toLowerCase();
+    if (!isValidEmail(email)) {
+      return res.status(400).json({ error: 'Please enter a valid email address.' });
+    }
+
+    const serviceClient = createServiceSupabaseClient();
+    if (!serviceClient) {
+      return res.status(503).json({ error: 'Database service key is not configured for newsletter signups.' });
+    }
+
+    const { error } = await serviceClient
+      .from('newsletter_subscribers')
+      .upsert(
+        {
+          email,
+          source: 'homepage',
+          is_active: true,
+        },
+        { onConflict: 'email' }
+      );
+
+    if (error) {
+      const msg = String(error.message || '');
+      if (msg.includes('newsletter_subscribers') || error.code === 'PGRST205' || error.code === '42P01') {
+        return res.status(503).json({
+          error: 'Newsletter subscription storage is not enabled yet. Run Migration 012 in Supabase SQL Editor.',
+        });
+      }
+      return res.status(400).json({ error: msg || 'Unable to save subscription.' });
+    }
+
+    return res.status(201).json({
+      subscribed: true,
+      email,
+      message: 'Subscribed! You will receive VexoKart new arrival and offer updates.',
     });
   });
 
@@ -1003,11 +1254,46 @@ async function startServer() {
   // CART, CHECKOUT, PAYMENTS & ORDERS ROUTES
   app.use('/api', createCartAndCheckoutRouter());
 
+  // CUSTOMER RETURNS, CANCELLATIONS & REFUNDS ROUTES
+  app.use('/api/returns', createReturnsRouter());
+
+  // ADMIN RETURNS & REFUNDS ROUTES (Protected by requireAdmin)
+  app.use('/api/admin/returns', createAdminReturnsRouter());
+
+  // ADMIN SMART ORDER CANCELLATIONS ROUTES (Protected by requireAdmin)
+  app.use('/api/admin/cancellations', createAdminCancellationsRouter());
+
+  // ADMIN ANALYTICS & BUSINESS INTELLIGENCE ROUTES (Protected by requireAdmin)
+  app.use('/api/admin/analytics', createAnalyticsRouter());
+
   // ADMIN SHIPPING ROUTES (Protected by requireAdmin)
   app.use('/api/admin/shipping', createShippingRouter());
 
   // ADMIN ROUTES (Protected by requireAdmin)
   app.use('/api/admin', createAdminRouter());
+
+  // Ensure unknown /api/* routes always return JSON instead of falling into SPA HTML
+  app.use('/api', (_req, res) => {
+    return res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  // Global /api JSON error handler (prevents Express HTML 500 pages breaking fetch().json())
+  app.use('/api', (err: any, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('[API Unhandled Error]', err?.message || err);
+    if (res.headersSent) return;
+    const status =
+      typeof err?.status === 'number' && err.status >= 400 && err.status < 600 ? err.status : 500;
+    return res.status(status).json({
+      error: err?.message || 'Unexpected server error while processing API request.',
+      diagnostic: {
+        stage: 'express_middleware',
+        errorType: err?.name || 'Error',
+      },
+    });
+  });
+
+  // LEGAL & SEO ROUTES (robots.txt, sitemap.xml)
+  app.use(createLegalAndSeoRouter());
 
   // Frontend mounting (Vite middleware in dev, static dist in production)
   if (!IS_PROD) {

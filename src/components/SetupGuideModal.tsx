@@ -82,7 +82,7 @@ export const SetupGuideModal: React.FC<SetupGuideModalProps> = ({
         </div>
 
         <div className="flex-1 overflow-y-auto p-5 space-y-5">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
             <div className="p-3.5 rounded-xl border border-zinc-200 bg-[#FAFAF8]">
               <div className="flex items-center gap-2 text-xs font-semibold text-[#18181B]">
                 {integrationStatus.supabaseConfigured ? (
@@ -111,7 +111,7 @@ export const SetupGuideModal: React.FC<SetupGuideModalProps> = ({
               <p className="mt-1 text-xs text-zinc-600">
                 {integrationStatus.supabaseSchemaReady
                   ? 'Tables & RLS active.'
-                  : 'Run migrations 001–005.'}
+                  : 'Run migrations 001–007.'}
               </p>
             </div>
 
@@ -146,13 +146,32 @@ export const SetupGuideModal: React.FC<SetupGuideModalProps> = ({
                   : 'Add SHIPROCKET_EMAIL & PASSWORD in Secrets.'}
               </p>
             </div>
+
+            <div className="p-3.5 rounded-xl border border-zinc-200 bg-[#FAFAF8]">
+              <div className="flex items-center gap-2 text-xs font-semibold text-[#18181B]">
+                {integrationStatus.razorpayConfigured ? (
+                  <ShieldCheck className="w-4 h-4 text-emerald-700" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 text-[#EA580C]" />
+                )}
+                <span>Razorpay Gateway</span>
+              </div>
+              <p className="mt-1 text-xs text-zinc-600">
+                {integrationStatus.razorpayConfigured
+                  ? integrationStatus.razorpayMode === 'test'
+                    ? 'Test Mode ready.'
+                    : 'Live Mode active.'
+                  : 'Add RAZORPAY_KEY_ID & SECRET in Secrets.'}
+              </p>
+            </div>
           </div>
 
           <div className="rounded-xl border border-zinc-200 p-4 space-y-2 text-sm text-zinc-700">
             <h3 className="font-display font-semibold text-[#18181B]">Mobile Setup Steps</h3>
             <ol className="list-decimal list-inside space-y-1.5 text-xs sm:text-sm leading-relaxed">
               <li>Add <code className="font-mono bg-zinc-100 px-1 rounded">SUPABASE_URL</code>, <code className="font-mono bg-zinc-100 px-1 rounded">SUPABASE_ANON_KEY</code>, <code className="font-mono bg-zinc-100 px-1 rounded">SUPABASE_SERVICE_ROLE_KEY</code>, and <code className="font-mono bg-zinc-100 px-1 rounded">ADMIN_EMAIL</code> in AI Studio Secrets.</li>
-              <li>Ensure migrations <strong>001</strong> through <strong>005_shipping_phase4.sql</strong> have been run in Supabase SQL Editor.</li>
+              <li>Ensure migrations <strong>001</strong> through <strong>007_gst_invoices_phase6.sql</strong> have been run in Supabase SQL Editor.</li>
+              <li>For Razorpay Test Mode &amp; webhook verification, add <code className="font-mono bg-zinc-100 px-1 rounded">RAZORPAY_KEY_ID</code> (<code className="font-mono">rzp_test_...</code>), <code className="font-mono bg-zinc-100 px-1 rounded">RAZORPAY_KEY_SECRET</code>, and <code className="font-mono bg-zinc-100 px-1 rounded">RAZORPAY_WEBHOOK_SECRET</code> in Secrets, then enable Online Payment in Admin → Settings.</li>
               <li>For live Shiprocket AWB &amp; pickup booking, add <code className="font-mono bg-zinc-100 px-1 rounded">SHIPROCKET_EMAIL</code>, <code className="font-mono bg-zinc-100 px-1 rounded">SHIPROCKET_PASSWORD</code>, and <code className="font-mono bg-zinc-100 px-1 rounded">SHIPROCKET_WEBHOOK_SECRET</code> in Secrets.</li>
               <li>Register or sign in with the email matching <code className="font-mono bg-zinc-100 px-1 rounded">ADMIN_EMAIL</code> to unlock the Store Admin &amp; Shipping Dashboard.</li>
             </ol>

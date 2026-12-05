@@ -9,6 +9,7 @@ import {
   AlertCircle,
   ShieldCheck,
   Package,
+  RefreshCw,
 } from 'lucide-react';
 import type {
   CartSummary,
@@ -35,13 +36,22 @@ interface CheckoutModalProps {
   onClose: () => void;
   onAddressesRefresh: (addresses: CustomerAddress[]) => void;
   onOrderConfirmed: (order: OrderRecord) => void;
+  onPaymentFailed?: () => void;
   onViewOrders: () => void;
 }
 
-function loadRazorpayScript(): Promise<boolean> {
+export function loadRazorpayScript(): Promise<boolean> {
   return new Promise((resolve) => {
     if (window.Razorpay) {
       resolve(true);
+      return;
+    }
+    const existing = document.querySelector<HTMLScriptElement>(
+      'script[src="https://checkout.razorpay.com/v1/checkout.js"]'
+    );
+    if (existing) {
+      existing.addEventListener('load', () => resolve(true), { once: true });
+      existing.addEventListener('error', () => resolve(false), { once: true });
       return;
     }
     const script = document.createElement('script');
@@ -61,6 +71,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   onClose,
   onAddressesRefresh,
   onOrderConfirmed,
+  onPaymentFailed,
   onViewOrders,
 }) => {
   const defaultAddr = addresses.find((a) => a.is_default) || addresses[0] || null;
@@ -85,10 +96,15 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmedOrder, setConfirmedOrder] = useState<OrderRecord | null>(null);
+  const [failedAttempt, setFailedAttempt] = useState<{
+    orderId: string;
+    orderNumber: string;
+  } | null>(null);
 
   useEffect(() => {
     if (isOpen) {
       setConfirmedOrder(null);
+      setFailedAttempt(null);
       setError(null);
       setIdempotencyKey(crypto.randomUUID());
       const def = addresses.find((a) => a.is_default) || addresses[0];
@@ -142,9 +158,147 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     }
   };
 
+  const launchRazorpayCheckout = async (checkoutInit: {
+    orderId: string;
+    orderNumber: string;
+    razorpayOrderId: string;
+    amountPaise: number;
+    currency: string;
+    keyId: string;
+  }) => {
+    const loaded = await loadRazorpayScript();
+    if (!loaded || !window.Razorpay) {
+      setError('Unable to load Razorpay Checkout script. Check your internet connection.');
+      setSubmitting(false);
+      return;
+    }
+
+    let handled = false;
+
+    const markFailureOnServer = async (params: {
+      cancelled: boolean;
+      razorpayPaymentId?: string;
+      reason?: string;
+    }) => {
+      try {
+        await fetch('/api/checkout/razorpay/mark-failed', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${accessToken}`,
+          },
+          body: JSON.stringify({
+            orderId: checkoutInit.orderId,
+            razorpayOrderId: checkoutInit.razorpayOrderId,
+            razorpayPaymentId: params.razorpayPaymentId,
+            cancelled: params.cancelled,
+            reason: params.reason,
+          }),
+        });
+        if (onPaymentFailed) onPaymentFailed();
+      } catch {
+        // Non-fatal
+      }
+    };
+
+    const rzp = new window.Razorpay({
+      key: checkoutInit.keyId,
+      amount: checkoutInit.amountPaise,
+      currency: checkoutInit.currency,
+      name: 'VexoKart',
+      description: `Order ${checkoutInit.orderNumber}`,
+      order_id: checkoutInit.razorpayOrderId,
+      prefill: {
+        name: profile.full_name,
+        email: profile.email,
+        contact: profile.phone || '',
+      },
+      theme: { color: '#F5C518' },
+      modal: {
+        ondismiss: async () => {
+          if (handled) return;
+          handled = true;
+          await markFailureOnServer({
+            cancelled: true,
+            reason: 'Payment checkout window closed before completing payment.',
+          });
+          setFailedAttempt({
+            orderId: checkoutInit.orderId,
+            orderNumber: checkoutInit.orderNumber,
+          });
+          setError(
+            `Payment was cancelled for Order ${checkoutInit.orderNumber}. You can retry payment now or complete it later from Order History.`
+          );
+          setSubmitting(false);
+        },
+      },
+      handler: async (response: any) => {
+        handled = true;
+        setSubmitting(true);
+        setError(null);
+        try {
+          const verifyRes = await fetch('/api/checkout/razorpay/verify', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${accessToken}`,
+            },
+            body: JSON.stringify({
+              razorpay_order_id: response.razorpay_order_id,
+              razorpay_payment_id: response.razorpay_payment_id,
+              razorpay_signature: response.razorpay_signature,
+            }),
+          });
+          const verifyData = await verifyRes.json();
+          if (!verifyRes.ok) {
+            setFailedAttempt({
+              orderId: checkoutInit.orderId,
+              orderNumber: checkoutInit.orderNumber,
+            });
+            setError(verifyData.error || 'Payment verification failed on server.');
+          } else {
+            setFailedAttempt(null);
+            setConfirmedOrder(verifyData.order);
+            onOrderConfirmed(verifyData.order);
+          }
+        } catch {
+          setFailedAttempt({
+            orderId: checkoutInit.orderId,
+            orderNumber: checkoutInit.orderNumber,
+          });
+          setError('Network error verifying Razorpay payment.');
+        } finally {
+          setSubmitting(false);
+        }
+      },
+    });
+
+    rzp.on('payment.failed', async (resp: any) => {
+      handled = true;
+      const desc =
+        resp?.error?.description ||
+        resp?.error?.reason ||
+        'Payment failed at Razorpay gateway.';
+      await markFailureOnServer({
+        cancelled: false,
+        razorpayPaymentId: resp?.error?.metadata?.payment_id,
+        reason: desc,
+      });
+      setFailedAttempt({
+        orderId: checkoutInit.orderId,
+        orderNumber: checkoutInit.orderNumber,
+      });
+      setError(`${desc} You can retry payment right away.`);
+      setSubmitting(false);
+    });
+
+    rzp.open();
+    setSubmitting(false);
+  };
+
   const handlePlaceOrder = async () => {
     setError(null);
-    if (!selectedAddressId) {
+    if (!selectedAddressId && !failedAttempt) {
       setError('Please select or add a delivery address.');
       return;
     }
@@ -169,14 +323,32 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         const data = await res.json();
         if (!res.ok) {
           setError(data.error || 'Could not place COD order.');
+          setSubmitting(false);
           return;
         }
         setConfirmedOrder(data.order);
         onOrderConfirmed(data.order);
+        setSubmitting(false);
         return;
       }
 
-      // Razorpay Flow (Genuine Server Order + Signature Verification)
+      // If retrying an unpaid Razorpay order created in this modal session, reuse same order safely
+      if (failedAttempt) {
+        const retryRes = await fetch(`/api/orders/${failedAttempt.orderId}/retry-payment`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${accessToken}` },
+        });
+        const retryData = await retryRes.json();
+        if (!retryRes.ok) {
+          setError(retryData.error || 'Unable to restart Razorpay payment.');
+          setSubmitting(false);
+          return;
+        }
+        await launchRazorpayCheckout(retryData);
+        return;
+      }
+
+      // Fresh Razorpay Checkout: Server-side Order Creation + Strict Signature & API Verification
       const createRes = await fetch('/api/checkout/razorpay/create-order', {
         method: 'POST',
         headers: {
@@ -193,70 +365,18 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       const createData = await createRes.json();
       if (!createRes.ok) {
         setError(createData.error || 'Unable to initiate Razorpay payment.');
-        return;
-      }
-
-      const loaded = await loadRazorpayScript();
-      if (!loaded || !window.Razorpay) {
-        setError('Unable to load Razorpay Checkout script. Check your internet connection.');
-        return;
-      }
-
-      const rzp = new window.Razorpay({
-        key: createData.keyId,
-        amount: createData.amountPaise,
-        currency: createData.currency,
-        name: 'VexoKart',
-        description: `Order ${createData.orderNumber}`,
-        order_id: createData.razorpayOrderId,
-        prefill: {
-          name: profile.full_name,
-          email: profile.email,
-          contact: profile.phone || '',
-        },
-        theme: { color: '#F5C518' },
-        handler: async (response: any) => {
-          setSubmitting(true);
-          try {
-            const verifyRes = await fetch('/api/checkout/razorpay/verify', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${accessToken}`,
-              },
-              body: JSON.stringify({
-                razorpay_order_id: response.razorpay_order_id,
-                razorpay_payment_id: response.razorpay_payment_id,
-                razorpay_signature: response.razorpay_signature,
-              }),
-            });
-            const verifyData = await verifyRes.json();
-            if (!verifyRes.ok) {
-              setError(verifyData.error || 'Payment verification failed.');
-            } else {
-              setConfirmedOrder(verifyData.order);
-              onOrderConfirmed(verifyData.order);
-            }
-          } catch {
-            setError('Network error verifying Razorpay payment.');
-          } finally {
-            setSubmitting(false);
-          }
-        },
-      });
-
-      rzp.on('payment.failed', (resp: any) => {
-        setError(resp?.error?.description || 'Payment failed or was cancelled.');
         setSubmitting(false);
-      });
+        return;
+      }
 
-      rzp.open();
-      setSubmitting(false);
+      await launchRazorpayCheckout(createData);
     } catch {
       setError('Network error during checkout. Please try again.');
       setSubmitting(false);
     }
   };
+
+  const confirmedPayment = confirmedOrder?.payments?.[0] || null;
 
   return (
     <div
@@ -295,14 +415,26 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                 <CheckCircle2 className="w-6 h-6 text-emerald-700 shrink-0 mt-0.5" />
                 <div className="space-y-1">
                   <h3 className="font-display text-lg font-bold text-[#18181B]">
-                    Thank you! Your order is placed.
+                    {confirmedOrder.payment_method === 'razorpay'
+                      ? 'Payment Verified & Order Confirmed!'
+                      : 'Thank you! Your COD order is placed.'}
                   </h3>
                   <p className="text-xs sm:text-sm text-zinc-700">
                     Order <strong className="font-mono">{confirmedOrder.order_number}</strong> ·{' '}
                     {confirmedOrder.payment_method === 'cod'
-                      ? `Cash on Delivery (₹${Number(confirmedOrder.total_amount).toLocaleString('en-IN')} payable at doorstep)`
-                      : 'Paid via Razorpay (Verified)'}
+                      ? `Cash on Delivery (₹${Number(confirmedOrder.total_amount).toLocaleString('en-IN')} payable upon delivery)`
+                      : `Paid via ${confirmedPayment?.method_detail || 'Razorpay'} (Verified)`}
                   </p>
+                  {confirmedPayment?.provider_payment_id && (
+                    <p className="text-xs font-mono text-emerald-900">
+                      Transaction ID: {confirmedPayment.provider_payment_id}
+                    </p>
+                  )}
+                  {confirmedOrder.gst_invoice && confirmedOrder.gst_invoice.customer_downloadable && (
+                    <p className="text-xs font-mono text-emerald-900">
+                      GST Tax Invoice: {confirmedOrder.gst_invoice.invoice_number} (Downloadable in My Orders)
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -329,6 +461,18 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
 
                 <div className="rounded-2xl border border-zinc-200 p-4 space-y-1.5 tabular-nums text-xs">
                   <p className="font-semibold text-zinc-500">Payment Summary</p>
+                  <div className="flex justify-between text-zinc-700">
+                    <span>Payment Method</span>
+                    <strong className="uppercase">{confirmedOrder.payment_method}</strong>
+                  </div>
+                  <div className="flex justify-between text-zinc-700">
+                    <span>Payment Status</span>
+                    <strong className="uppercase text-emerald-700">
+                      {confirmedOrder.payment_method === 'cod' && confirmedOrder.payment_status === 'pending'
+                        ? 'COD Pending'
+                        : confirmedOrder.payment_status}
+                    </strong>
+                  </div>
                   <div className="flex justify-between text-zinc-700">
                     <span>Subtotal</span>
                     <span>₹{Number(confirmedOrder.subtotal).toLocaleString('en-IN')}</span>
@@ -593,7 +737,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <button
                     type="button"
-                    disabled={!cart.cod_enabled}
+                    disabled={!cart.cod_enabled || Boolean(failedAttempt)}
                     onClick={() => setPaymentMethod('cod')}
                     className={`p-4 rounded-2xl border text-left transition-colors cursor-pointer disabled:opacity-50 ${
                       paymentMethod === 'cod'
@@ -607,7 +751,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                     </div>
                     <p className="text-xs text-zinc-600 mt-1">
                       {cart.cod_enabled
-                        ? 'Pay cash or UPI upon delivery.'
+                        ? `Pay ₹${cart.total_amount.toLocaleString('en-IN')} cash or UPI at doorstep.`
                         : 'Currently disabled by store settings.'}
                     </p>
                   </button>
@@ -621,15 +765,22 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                         : 'border-zinc-200 bg-white'
                     }`}
                   >
-                    <div className="flex items-center gap-2 font-display text-sm font-bold text-[#18181B]">
-                      <CreditCard className="w-4 h-4 text-[#EA580C]" />
-                      <span>Razorpay (UPI / Card / NetBanking)</span>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 font-display text-sm font-bold text-[#18181B]">
+                        <CreditCard className="w-4 h-4 text-[#EA580C]" />
+                        <span>Razorpay Online</span>
+                      </div>
+                      {cart.razorpay_configured && cart.razorpay_mode === 'test' && (
+                        <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-900 font-mono text-[10px] font-bold">
+                          TEST MODE
+                        </span>
+                      )}
                     </div>
                     <p className="text-xs text-zinc-600 mt-1">
                       {cart.razorpay_configured && cart.online_payment_enabled
-                        ? 'Server-verified online checkout.'
+                        ? 'UPI, Cards & NetBanking with server verification.'
                         : !cart.razorpay_configured
-                        ? 'Awaiting Razorpay API keys in Secrets (Test/Live).'
+                        ? 'Add RAZORPAY_KEY_ID & SECRET in Secrets.'
                         : 'Enable Online Payments in Admin Store Settings.'}
                     </p>
                   </button>
@@ -651,15 +802,42 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               </div>
 
               {error && (
-                <div className="flex items-start gap-2 text-xs text-red-700 bg-red-50 border border-red-200 rounded-xl p-3">
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span>{error}</span>
+                <div className="rounded-xl p-3.5 bg-red-50 border border-red-200 space-y-2">
+                  <div className="flex items-start gap-2 text-xs text-red-700">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{error}</span>
+                  </div>
+                  {failedAttempt && (
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={submitting}
+                        onClick={handlePlaceOrder}
+                        className="min-h-[36px] px-3.5 rounded-lg bg-[#18181B] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Retry Razorpay Payment</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClose();
+                          onViewOrders();
+                        }}
+                        className="min-h-[36px] px-3 rounded-lg border border-red-200 bg-white text-red-800 text-xs font-semibold cursor-pointer"
+                      >
+                        View Order {failedAttempt.orderNumber}
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 
               <div className="flex items-center gap-2 text-xs text-zinc-500">
                 <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" />
-                <span>Prices, coupon discounts, and inventory are re-verified on the server before confirmation.</span>
+                <span>
+                  Prices, coupon discounts, inventory, and payment signatures are strictly verified on the server.
+                </span>
               </div>
             </div>
           )}
@@ -670,12 +848,14 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
           <div className="border-t border-zinc-200 bg-[#FAFAF8] p-5 pb-safe">
             <button
               type="button"
-              disabled={submitting || !selectedAddressId}
+              disabled={submitting || (!selectedAddressId && !failedAttempt)}
               onClick={handlePlaceOrder}
               className="w-full min-h-[48px] rounded-xl bg-[#F5C518] hover:bg-[#E0B000] text-[#18181B] font-bold text-sm transition-colors disabled:opacity-50 cursor-pointer tabular-nums"
             >
               {submitting
-                ? 'Verifying & Placing Order...'
+                ? 'Verifying with Server...'
+                : failedAttempt
+                ? `Retry Razorpay Payment (${failedAttempt.orderNumber}) · ₹${cart.total_amount.toLocaleString('en-IN')}`
                 : paymentMethod === 'cod'
                 ? `Place COD Order · ₹${cart.total_amount.toLocaleString('en-IN')}`
                 : `Pay Securely with Razorpay · ₹${cart.total_amount.toLocaleString('en-IN')}`}

@@ -7,7 +7,42 @@ import {
   isSupabaseConfigured,
 } from './supabaseClient.js';
 import { isSafeHttpUrl, sanitizeText, slugify, verifyImageMagicBytes } from './security.js';
-import type { ProductStatus, RlsVerificationCheck } from '../types/vexokart.js';
+import type { ProductStatus, RefundTrackingStatus, RlsVerificationCheck } from '../types/vexokart.js';
+import {
+  fetchRazorpayOrderPaymentsApi,
+  fetchRazorpayPaymentApi,
+  finalizeVerifiedRazorpayOrder,
+  getMaskedRazorpayKeyId,
+  getRazorpayMode,
+  isRazorpayConfigured,
+  isRazorpayWebhookConfigured,
+  sanitizeOrderForClient,
+} from './razorpayService.js';
+import {
+  INDIAN_GST_STATES,
+  attachGstInvoicesToOrders,
+  enrichInvoiceAccess,
+  ensureGstInvoiceForOrder,
+  fetchGstInvoiceForOrder,
+  generateGstInvoicePdfBuffer,
+  getGstSellerConfig,
+  recordInvoiceCancellationOrCreditNote,
+  validateGstinFormat,
+  validateSellerGstConfig,
+} from './gstInvoiceService.js';
+import {
+  adminCancelOrderDirect,
+  attachCancellationMetaToOrders,
+} from './cancellationService.js';
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const VALID_REFUND_STATUSES: RefundTrackingStatus[] = [
+  'none',
+  'refund_requested',
+  'refund_processing',
+  'refunded',
+  'partially_refunded',
+];
 
 export interface AdminAuthedRequest extends Request {
   accessToken?: string;
@@ -67,60 +102,69 @@ export async function syncAdminPromotion(
 }
 
 export async function requireAdmin(req: AdminAuthedRequest, res: Response, next: NextFunction) {
-  if (!isSupabaseConfigured()) {
-    return res.status(503).json({
-      error: 'Supabase is not configured on the server.',
-      code: 'SUPABASE_NOT_CONFIGURED',
+  try {
+    if (!isSupabaseConfigured()) {
+      return res.status(503).json({
+        error: 'Supabase is not configured on the server.',
+        code: 'SUPABASE_NOT_CONFIGURED',
+      });
+    }
+
+    const token = extractBearerToken(req);
+    if (!token) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+
+    const anon = createAnonSupabaseClient();
+    if (!anon) {
+      return res.status(503).json({ error: 'Supabase client unavailable.' });
+    }
+
+    const { data, error } = await anon.auth.getUser(token);
+    if (error || !data?.user) {
+      return res.status(401).json({ error: 'Invalid or expired session.' });
+    }
+
+    await syncAdminPromotion(
+      data.user.id,
+      data.user.email,
+      data.user.user_metadata?.full_name as string | undefined
+    );
+
+    const userClient = createUserSupabaseClient(token);
+    if (!userClient) {
+      return res.status(503).json({ error: 'Supabase client unavailable.' });
+    }
+
+    const { data: profile, error: profError } = await userClient
+      .from('profiles')
+      .select('id, role, is_active, email, full_name')
+      .eq('id', data.user.id)
+      .maybeSingle();
+
+    if (profError || !profile) {
+      return res.status(403).json({ error: 'Profile unavailable or database schema missing.' });
+    }
+
+    if (!profile.is_active || (profile.role !== 'admin' && profile.role !== 'super_admin')) {
+      return res.status(403).json({
+        error: 'Admin access denied. Your account does not have store administrator permissions.',
+      });
+    }
+
+    req.accessToken = token;
+    req.userId = data.user.id;
+    req.userEmail = data.user.email ?? undefined;
+    req.userRole = profile.role;
+    return next();
+  } catch (err: any) {
+    console.error('[requireAdmin error]', err?.message || err);
+    if (res.headersSent) return;
+    return res.status(502).json({
+      error: 'Unable to verify administrator session with authentication service.',
+      diagnostic: { stage: 'require_admin' },
     });
   }
-
-  const token = extractBearerToken(req);
-  if (!token) {
-    return res.status(401).json({ error: 'Authentication required.' });
-  }
-
-  const anon = createAnonSupabaseClient();
-  if (!anon) {
-    return res.status(503).json({ error: 'Supabase client unavailable.' });
-  }
-
-  const { data, error } = await anon.auth.getUser(token);
-  if (error || !data?.user) {
-    return res.status(401).json({ error: 'Invalid or expired session.' });
-  }
-
-  await syncAdminPromotion(
-    data.user.id,
-    data.user.email,
-    data.user.user_metadata?.full_name as string | undefined
-  );
-
-  const userClient = createUserSupabaseClient(token);
-  if (!userClient) {
-    return res.status(503).json({ error: 'Supabase client unavailable.' });
-  }
-
-  const { data: profile, error: profError } = await userClient
-    .from('profiles')
-    .select('id, role, is_active, email, full_name')
-    .eq('id', data.user.id)
-    .maybeSingle();
-
-  if (profError || !profile) {
-    return res.status(403).json({ error: 'Profile unavailable or database schema missing.' });
-  }
-
-  if (!profile.is_active || (profile.role !== 'admin' && profile.role !== 'super_admin')) {
-    return res.status(403).json({
-      error: 'Admin access denied. Your account does not have store administrator permissions.',
-    });
-  }
-
-  req.accessToken = token;
-  req.userId = data.user.id;
-  req.userEmail = data.user.email ?? undefined;
-  req.userRole = profile.role;
-  return next();
 }
 
 async function logAdminActivity(
@@ -383,6 +427,9 @@ export function createAdminRouter(): Router {
         stock_quantity: baseInv?.stock_quantity ?? 0,
         low_stock_threshold: baseInv?.low_stock_threshold ?? 5,
         primary_image_url: primary?.image_url ?? null,
+        is_fragile: Array.isArray(p.keywords)
+          ? p.keywords.some((k: unknown) => String(k || '').trim().toLowerCase() === 'fragile')
+          : false,
         images,
         variants: p.product_variants ?? [],
       };
@@ -401,11 +448,16 @@ export function createAdminRouter(): Router {
     const brand = sanitizeText(req.body?.brand, 80) || 'VexoKart';
     const description = sanitizeText(req.body?.description, 4000);
     const hsnCode = sanitizeText(req.body?.hsnCode, 20) || null;
-    const keywords = Array.isArray(req.body?.keywords)
-      ? req.body.keywords.map((k: unknown) => sanitizeText(k, 40)).filter(Boolean).slice(0, 20)
+    const rawKw = Array.isArray(req.body?.keywords)
+      ? req.body.keywords.map((k: unknown) => sanitizeText(k, 40)).filter(Boolean)
       : typeof req.body?.keywords === 'string'
-      ? req.body.keywords.split(',').map((k: string) => sanitizeText(k, 40)).filter(Boolean).slice(0, 20)
+      ? req.body.keywords.split(',').map((k: string) => sanitizeText(k, 40)).filter(Boolean)
       : [];
+    const filteredKw = rawKw.filter((k: string) => k.toLowerCase() !== 'fragile');
+    if (req.body?.isFragile === true || rawKw.some((k: string) => k.toLowerCase() === 'fragile')) {
+      filteredKw.push('fragile');
+    }
+    const keywords = filteredKw.slice(0, 20);
 
     const mrp = Number(req.body?.mrp);
     const sellingPrice = Number(req.body?.sellingPrice);
@@ -556,8 +608,20 @@ export function createAdminRouter(): Router {
       updates.status = req.body.status;
     }
 
-    if (Array.isArray(req.body?.keywords)) {
-      updates.keywords = req.body.keywords.map((k: unknown) => sanitizeText(k, 40)).filter(Boolean).slice(0, 20);
+    if (Array.isArray(req.body?.keywords) || typeof req.body?.keywords === 'string' || req.body?.isFragile !== undefined) {
+      const parsedKw = Array.isArray(req.body?.keywords)
+        ? req.body.keywords.map((k: unknown) => sanitizeText(k, 40)).filter(Boolean)
+        : typeof req.body?.keywords === 'string'
+        ? req.body.keywords.split(',').map((k: string) => sanitizeText(k, 40)).filter(Boolean)
+        : [];
+      const withoutFragile = parsedKw.filter((k: string) => k.toLowerCase() !== 'fragile');
+      if (
+        req.body?.isFragile === true ||
+        (req.body?.isFragile === undefined && parsedKw.some((k: string) => k.toLowerCase() === 'fragile'))
+      ) {
+        withoutFragile.push('fragile');
+      }
+      updates.keywords = withoutFragile.slice(0, 20);
     }
 
     const { data: product, error } = await userClient
@@ -963,6 +1027,7 @@ export function createAdminRouter(): Router {
   // 9. Admin Orders Overview
   router.get('/orders', async (req: AdminAuthedRequest, res: Response) => {
     const userClient = createUserSupabaseClient(req.accessToken!);
+    const serviceClient = createServiceSupabaseClient();
     if (!userClient) return res.status(503).json({ error: 'Supabase unavailable.' });
 
     const { data, error } = await userClient
@@ -972,7 +1037,766 @@ export function createAdminRouter(): Router {
       .limit(50);
 
     if (error) return res.status(400).json({ error: error.message });
-    return res.json({ orders: data ?? [] });
+    const sanitized = (data ?? []).map((o: any) => sanitizeOrderForClient(o));
+    const withInvoices = await attachGstInvoicesToOrders(serviceClient, sanitized, { customerView: false });
+    const orders = serviceClient
+      ? await attachCancellationMetaToOrders(serviceClient, withInvoices, { includeAuditLogs: false })
+      : withInvoices;
+    return res.json({ orders });
+  });
+
+  // 9b. Admin direct order cancellation endpoint (alias under /api/admin/orders/:id/cancel)
+  router.post('/orders/:id/cancel', async (req: AdminAuthedRequest, res: Response) => {
+    const orderId = sanitizeText(req.params.id, 64);
+    if (!UUID_RE.test(orderId)) return res.status(400).json({ error: 'Invalid order ID.' });
+
+    const serviceClient = createServiceSupabaseClient();
+    if (!serviceClient) return res.status(503).json({ error: 'Supabase unavailable.' });
+
+    const reason = sanitizeText(req.body?.reason, 220) || 'Cancelled by admin prior to dispatch';
+    const notes = sanitizeText(req.body?.notes || req.body?.adminNotes, 500) || null;
+
+    const result = await adminCancelOrderDirect({
+      serviceClient,
+      orderId,
+      adminId: req.userId!,
+      reason,
+      adminNotes: notes,
+      ipAddress: req.ip || null,
+    });
+
+    if (!result.ok) {
+      return res.status(result.status || 400).json({
+        error: result.error || 'Unable to cancel order.',
+        blockedDispatched: Boolean('blockedDispatched' in result && result.blockedDispatched),
+        shiprocketFailed: Boolean('shiprocketFailed' in result && result.shiprocketFailed),
+        shiprocketError: 'shiprocketError' in result ? result.shiprocketError || null : null,
+      });
+    }
+
+    return res.json({
+      order: result.order,
+      refundRecord: result.refundRecord || null,
+      stockRestoredQty: result.stockRestoredQty || 0,
+      shiprocketResult: result.shiprocketResult || null,
+      message: result.message,
+    });
+  });
+
+  // 10. Admin Razorpay & Payment Gateway Status (Read-only, zero secrets)
+  router.get('/payments/status', async (_req: AdminAuthedRequest, res: Response) => {
+    const serviceClient = createServiceSupabaseClient();
+    const { data: settingsRow } = serviceClient
+      ? await serviceClient
+          .from('store_settings')
+          .select('cod_enabled, online_payment_enabled')
+          .limit(1)
+          .maybeSingle()
+      : { data: null };
+
+    return res.json({
+      razorpayConfigured: isRazorpayConfigured(),
+      razorpayMode: getRazorpayMode(),
+      maskedKeyId: getMaskedRazorpayKeyId(),
+      webhookConfigured: isRazorpayWebhookConfigured(),
+      codEnabled: settingsRow ? settingsRow.cod_enabled !== false : true,
+      onlinePaymentEnabled: Boolean(settingsRow?.online_payment_enabled),
+    });
+  });
+
+  // 11. Admin Verify / Sync Pending or Failed Razorpay Payment Status via Razorpay REST API
+  router.post('/payments/:orderId/verify-status', async (req: AdminAuthedRequest, res: Response) => {
+    const orderId = sanitizeText(req.params.orderId, 64);
+    if (!UUID_RE.test(orderId)) return res.status(400).json({ error: 'Invalid order ID.' });
+
+    if (!isRazorpayConfigured()) {
+      return res.status(503).json({
+        error: 'Razorpay credentials (RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET) are not configured on the server.',
+      });
+    }
+
+    const serviceClient = createServiceSupabaseClient();
+    if (!serviceClient) return res.status(503).json({ error: 'Supabase unavailable.' });
+
+    const { data: order } = await serviceClient
+      .from('orders')
+      .select('*, order_items (*), payments (*), shipments (*), shipment_events (*), pickup_requests (*), shipping_labels (*)')
+      .eq('id', orderId)
+      .maybeSingle();
+
+    if (!order) return res.status(404).json({ error: 'Order not found.' });
+    if (order.payment_method !== 'razorpay') {
+      return res.status(400).json({ error: 'Only Razorpay orders can be verified against Razorpay API.' });
+    }
+    if (order.payment_status === 'paid') {
+      return res.json({
+        order: sanitizeOrderForClient(order),
+        message: 'Order payment is already verified as Paid.',
+      });
+    }
+
+    const latestPayment = [...(order.payments ?? [])].sort(
+      (a: any, b: any) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+    )[0];
+
+    if (!latestPayment?.provider_order_id && !latestPayment?.provider_payment_id) {
+      return res.status(400).json({
+        error: 'No Razorpay order ID or payment ID found on this order.',
+      });
+    }
+
+    let candidatePayment: any = null;
+
+    if (latestPayment.provider_order_id) {
+      const listRes = await fetchRazorpayOrderPaymentsApi(latestPayment.provider_order_id);
+      if (listRes.ok === false) {
+        return res.status(listRes.status).json({ error: listRes.error });
+      }
+      candidatePayment =
+        listRes.items.find((p: any) => p.status === 'captured') ||
+        listRes.items.find((p: any) => p.status === 'authorized') ||
+        listRes.items[0] ||
+        null;
+    } else if (latestPayment.provider_payment_id) {
+      const pRes = await fetchRazorpayPaymentApi(latestPayment.provider_payment_id);
+      if (pRes.ok === false) return res.status(pRes.status).json({ error: pRes.error });
+      candidatePayment = pRes.data;
+    }
+
+    if (!candidatePayment) {
+      return res.json({
+        order: sanitizeOrderForClient(order),
+        reconciled: false,
+        message: 'No payment attempts completed at Razorpay for this order yet. Order remains unpaid.',
+      });
+    }
+
+    const finalizeRes = await finalizeVerifiedRazorpayOrder({
+      orderId: order.id,
+      paymentRowId: latestPayment.id,
+      razorpayOrderId: latestPayment.provider_order_id || candidatePayment.order_id,
+      razorpayPaymentId: candidatePayment.id,
+      verifiedPayment: candidatePayment,
+      source: 'admin_sync',
+    });
+
+    await logAdminActivity(
+      req.accessToken!,
+      req.userId!,
+      'admin_verify_razorpay_payment',
+      'order',
+      order.id,
+      {
+        order_number: order.order_number,
+        provider_order_id: latestPayment.provider_order_id,
+        provider_payment_id: candidatePayment.id,
+        razorpay_status: candidatePayment.status,
+        marked_paid: finalizeRes.ok,
+      },
+      req.ip
+    );
+
+    const { data: refreshed } = await serviceClient
+      .from('orders')
+      .select('*, order_items (*), payments (*), shipments (*), shipment_events (*), pickup_requests (*), shipping_labels (*)')
+      .eq('id', order.id)
+      .single();
+
+    if (!finalizeRes.ok) {
+      return res.status(finalizeRes.statusCode === 402 || finalizeRes.statusCode === 409 ? 200 : finalizeRes.statusCode).json({
+        order: sanitizeOrderForClient(refreshed),
+        reconciled: false,
+        message: finalizeRes.error,
+      });
+    }
+
+    return res.json({
+      order: sanitizeOrderForClient(refreshed),
+      reconciled: true,
+      message: `Verified Razorpay payment ${candidatePayment.id} as Captured and marked order Paid.`,
+    });
+  });
+
+  // 12. Admin Manual Refund Status Tracking (NEVER triggers automated Razorpay refunds)
+  router.post('/payments/:orderId/refund-status', async (req: AdminAuthedRequest, res: Response) => {
+    const orderId = sanitizeText(req.params.orderId, 64);
+    if (!UUID_RE.test(orderId)) return res.status(400).json({ error: 'Invalid order ID.' });
+
+    const refundStatus = sanitizeText(req.body?.refundStatus, 32) as RefundTrackingStatus;
+    const refundReference = sanitizeText(req.body?.refundReference, 80) || null;
+    const refundNotes = sanitizeText(req.body?.refundNotes, 250) || null;
+    const rawRefundAmount = req.body?.refundAmount;
+
+    if (!VALID_REFUND_STATUSES.includes(refundStatus)) {
+      return res.status(400).json({ error: 'Invalid refund tracking status.' });
+    }
+
+    const serviceClient = createServiceSupabaseClient();
+    if (!serviceClient) return res.status(503).json({ error: 'Supabase unavailable.' });
+
+    const { data: order } = await serviceClient
+      .from('orders')
+      .select('*, payments (*)')
+      .eq('id', orderId)
+      .maybeSingle();
+
+    if (!order) return res.status(404).json({ error: 'Order not found.' });
+
+    if (
+      refundStatus !== 'none' &&
+      order.payment_status !== 'paid' &&
+      order.payment_status !== 'refunded' &&
+      order.payment_status !== 'partially_refunded'
+    ) {
+      return res.status(400).json({
+        error: 'Refund tracking can only be recorded for Paid orders.',
+      });
+    }
+
+    const totalOrderAmt = Number(order.total_amount || 0);
+    let refundAmount: number | null = null;
+    if (rawRefundAmount !== undefined && rawRefundAmount !== null && rawRefundAmount !== '') {
+      const parsed = Number(rawRefundAmount);
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > totalOrderAmt) {
+        return res.status(400).json({
+          error: `Refund amount must be between ₹0 and ₹${totalOrderAmt.toLocaleString('en-IN')}.`,
+        });
+      }
+      refundAmount = Math.round(parsed * 100) / 100;
+    } else if (refundStatus === 'refunded') {
+      refundAmount = totalOrderAmt;
+    }
+
+    if (refundStatus === 'refunded' || refundStatus === 'partially_refunded') {
+      await serviceClient
+        .from('orders')
+        .update({ payment_status: refundStatus })
+        .eq('id', order.id);
+    } else if (
+      refundStatus === 'none' &&
+      (order.payment_status === 'refunded' || order.payment_status === 'partially_refunded')
+    ) {
+      await serviceClient
+        .from('orders')
+        .update({ payment_status: 'paid' })
+        .eq('id', order.id);
+    }
+
+    const targetPayment =
+      (order.payments ?? []).find((p: any) => p.status === 'captured' || p.status === 'refunded') ||
+      (order.payments ?? [])[0] ||
+      null;
+
+    if (targetPayment) {
+      const prevRaw =
+        targetPayment.raw_payload && typeof targetPayment.raw_payload === 'object'
+          ? targetPayment.raw_payload
+          : {};
+      const nextPmtStatus =
+        refundStatus === 'refunded'
+          ? 'refunded'
+          : targetPayment.status === 'refunded' && refundStatus === 'none'
+          ? 'captured'
+          : targetPayment.status;
+
+      await serviceClient
+        .from('payments')
+        .update({
+          status: nextPmtStatus,
+          raw_payload: {
+            ...prevRaw,
+            refund_tracking: {
+              status: refundStatus,
+              amount: refundAmount,
+              reference: refundReference,
+              notes: refundNotes,
+              updated_by: req.userId!,
+              updated_at: new Date().toISOString(),
+            },
+          },
+        })
+        .eq('id', targetPayment.id);
+    }
+
+    await logAdminActivity(
+      req.accessToken!,
+      req.userId!,
+      'manual_refund_status_update',
+      'order',
+      order.id,
+      {
+        order_number: order.order_number,
+        refund_status: refundStatus,
+        refund_amount: refundAmount,
+        refund_reference: refundReference,
+        note: 'Tracking update only; no automated gateway refund triggered.',
+      },
+      req.ip
+    );
+
+    const { data: refreshed } = await serviceClient
+      .from('orders')
+      .select('*, order_items (*), payments (*), shipments (*), shipment_events (*), pickup_requests (*), shipping_labels (*)')
+      .eq('id', order.id)
+      .single();
+
+    const [hydrated] = refreshed
+      ? await attachGstInvoicesToOrders(serviceClient, [sanitizeOrderForClient(refreshed)], {
+          customerView: false,
+        })
+      : [null];
+
+    return res.json({
+      order: hydrated,
+      message: `Refund tracking updated to "${refundStatus.replace(/_/g, ' ')}" (tracking only, no automatic payout sent).`,
+    });
+  });
+
+  // 13. GST & INVOICE MANAGEMENT (Phase 6)
+  router.get('/gst/config', async (_req: AdminAuthedRequest, res: Response) => {
+    const serviceClient = createServiceSupabaseClient();
+    if (!serviceClient) return res.status(503).json({ error: 'Supabase unavailable.' });
+
+    const config = await getGstSellerConfig(serviceClient);
+    return res.json({ config, states: INDIAN_GST_STATES });
+  });
+
+  router.patch('/gst/config', async (req: AdminAuthedRequest, res: Response) => {
+    const serviceClient = createServiceSupabaseClient();
+    const userClient = createUserSupabaseClient(req.accessToken!);
+    if (!serviceClient || !userClient) return res.status(503).json({ error: 'Supabase unavailable.' });
+
+    const { data: current } = await serviceClient.from('store_settings').select('*').limit(1).maybeSingle();
+    if (!current) return res.status(404).json({ error: 'Store settings row missing.' });
+
+    const legalBusinessName = sanitizeText(req.body?.legalBusinessName, 140);
+    const gstinRaw = sanitizeText(req.body?.gstin, 20).toUpperCase().replace(/\s+/g, '');
+    const gstinCheck = validateGstinFormat(gstinRaw);
+
+    if (!legalBusinessName || legalBusinessName.length < 3) {
+      return res.status(400).json({ error: 'Legal business name must be at least 3 characters.' });
+    }
+    if (!gstinCheck.valid) {
+      return res.status(400).json({
+        error: 'Enter a valid 15-character Indian GSTIN (example: 27ABCDE1234F1Z5).',
+      });
+    }
+
+    const regInput = req.body?.registeredAddress || {};
+    const addressLine1 = sanitizeText(regInput.address_line1, 200);
+    const addressLine2 = sanitizeText(regInput.address_line2, 200);
+    const city = sanitizeText(regInput.city, 80);
+    const pincode = sanitizeText(regInput.pincode, 10);
+    const sellerStateCode = sanitizeText(req.body?.sellerStateCode || gstinCheck.stateCode, 4).padStart(2, '0');
+    const matchedState = INDIAN_GST_STATES.find((s) => s.code === sellerStateCode);
+    const sellerState = matchedState?.name || sanitizeText(req.body?.sellerState, 60);
+
+    if (!addressLine1 || !city || !/^[1-9][0-9]{5}$/.test(pincode)) {
+      return res.status(400).json({
+        error: 'Registered street address, city, and valid 6-digit Indian pincode are required.',
+      });
+    }
+    if (!matchedState) {
+      return res.status(400).json({ error: 'Select a valid Indian GST State / Union Territory.' });
+    }
+    if (gstinCheck.stateCode && gstinCheck.stateCode !== matchedState.code) {
+      return res.status(400).json({
+        error: `GSTIN first 2 digits (${gstinCheck.stateCode}) do not match ${matchedState.name} (${matchedState.code}).`,
+      });
+    }
+
+    const invoicePrefix =
+      sanitizeText(req.body?.invoicePrefix, 10).toUpperCase().replace(/[^A-Z0-9-]/g, '') || 'VK';
+    const separator = req.body?.invoiceFySeparator === '-' ? '-' : '/';
+
+    let cleanLogoUrl: string | null = current.logo_url || null;
+    if (req.body?.logoUrl !== undefined) {
+      const candidate = sanitizeText(req.body.logoUrl, 400);
+      if (!candidate) {
+        cleanLogoUrl = null;
+      } else if (
+        candidate.startsWith('/assets/') ||
+        candidate.startsWith('/src/assets/') ||
+        isSafeHttpUrl(candidate)
+      ) {
+        cleanLogoUrl = candidate;
+      } else {
+        return res.status(400).json({ error: 'Logo URL must be a valid HTTP/HTTPS URL or asset path.' });
+      }
+    }
+
+    const updates: Record<string, unknown> = {
+      legal_business_name: legalBusinessName,
+      gstin: gstinCheck.normalized,
+      registered_address: {
+        address_line1: addressLine1,
+        address_line2: addressLine2 || null,
+        city,
+        state: matchedState.name,
+        state_code: matchedState.code,
+        pincode,
+      },
+      seller_state: sellerState,
+      seller_state_code: matchedState.code,
+      invoice_prefix: invoicePrefix,
+      invoice_fy_separator: separator,
+      logo_url: cleanLogoUrl,
+    };
+
+    if (req.body?.storeName !== undefined && sanitizeText(req.body.storeName, 80)) {
+      updates.store_name = sanitizeText(req.body.storeName, 80);
+    }
+
+    const { data: savedRow, error } = await serviceClient
+      .from('store_settings')
+      .update(updates)
+      .eq('id', current.id)
+      .select('*')
+      .single();
+
+    if (error) {
+      return res.status(400).json({
+        error: error.message.includes('column')
+          ? 'Run SQL migration 007_gst_invoices_phase6.sql in Supabase first to save GST business fields.'
+          : error.message,
+      });
+    }
+
+    await logAdminActivity(
+      req.accessToken!,
+      req.userId!,
+      'update_gst_configuration',
+      'store_settings',
+      current.id,
+      {
+        legal_business_name: legalBusinessName,
+        gstin: gstinCheck.normalized,
+        seller_state: matchedState.name,
+        seller_state_code: matchedState.code,
+        invoice_prefix: invoicePrefix,
+      },
+      req.ip
+    );
+
+    return res.json({ config: validateSellerGstConfig(savedRow) });
+  });
+
+  router.get('/gst/invoices', async (req: AdminAuthedRequest, res: Response) => {
+    const serviceClient = createServiceSupabaseClient();
+    if (!serviceClient) return res.status(503).json({ error: 'Supabase unavailable.' });
+
+    const paymentMethodFilter = sanitizeText(req.query.paymentMethod, 20).toLowerCase();
+    const statusFilter = sanitizeText(req.query.status, 30).toLowerCase();
+    const search = sanitizeText(req.query.q, 80).toLowerCase();
+
+    const [config, invoicesRes, ordersRes] = await Promise.all([
+      getGstSellerConfig(serviceClient),
+      serviceClient
+        .from('gst_invoices')
+        .select('*, orders (id, order_number, status, payment_method, payment_status, total_amount, created_at)')
+        .eq('invoice_type', 'tax_invoice')
+        .order('created_at', { ascending: false })
+        .limit(200),
+      serviceClient
+        .from('orders')
+        .select('id, order_number, status, payment_method, payment_status, total_amount, address_snapshot, created_at')
+        .neq('status', 'cancelled')
+        .order('created_at', { ascending: false })
+        .limit(200),
+    ]);
+
+    const schemaMissing = Boolean(
+      invoicesRes.error && invoicesRes.error.message?.toLowerCase().includes('gst_invoices')
+    );
+    const rawInvoices = invoicesRes.data ?? [];
+    const hydratedInvoices = rawInvoices.map((inv: any) => enrichInvoiceAccess(inv, inv.orders));
+
+    const invoiceByOrderId = new Map<string, any>(
+      hydratedInvoices.map((inv: any) => [inv.order_id, inv])
+    );
+
+    // Eligible orders that still do not have an issued GST invoice
+    const pendingOrders: Array<{
+      order_id: string;
+      order_number: string;
+      order_status: string;
+      payment_method: string;
+      payment_status: string;
+      total_amount: number;
+      customer_name: string;
+      created_at: string;
+      invoice_status: string;
+      reason: string;
+    }> = [];
+
+    for (const o of ordersRes.data ?? []) {
+      const existing = invoiceByOrderId.get(o.id);
+      const isEligiblePrepaid = o.payment_method === 'razorpay' && o.payment_status === 'paid';
+      const isEligibleCodDispatch = o.payment_method === 'cod' && o.status !== 'new';
+      if (!isEligiblePrepaid && !isEligibleCodDispatch) continue;
+
+      if (!existing || existing.invoice_status === 'pending_gst_config') {
+        pendingOrders.push({
+          order_id: o.id,
+          order_number: o.order_number,
+          order_status: o.status,
+          payment_method: o.payment_method,
+          payment_status: o.payment_status,
+          total_amount: Number(o.total_amount || 0),
+          customer_name: o.address_snapshot?.full_name || 'Customer',
+          created_at: o.created_at,
+          invoice_status: existing?.invoice_status || 'not_generated',
+          reason:
+            existing?.invoice_status === 'pending_gst_config'
+              ? existing.warnings?.[0] || 'Seller GST details incomplete'
+              : o.payment_method === 'cod'
+              ? 'Ready for dispatch GST invoice'
+              : 'Paid order awaiting GST invoice',
+        });
+      }
+    }
+
+    const issuedInvoices = hydratedInvoices.filter((i: any) => i.invoice_status !== 'pending_gst_config');
+    const summary = {
+      totalInvoices: issuedInvoices.length,
+      prepaidInvoices: issuedInvoices.filter((i: any) => i.payment_method === 'razorpay').length,
+      codInvoices: issuedInvoices.filter((i: any) => i.payment_method === 'cod').length,
+      pendingInvoices: pendingOrders.length,
+      cancelledInvoices: issuedInvoices.filter(
+        (i: any) => i.invoice_status === 'cancelled' || i.invoice_status === 'credit_note_issued'
+      ).length,
+    };
+
+    let filtered = issuedInvoices;
+    if (paymentMethodFilter && paymentMethodFilter !== 'all') {
+      filtered = filtered.filter((i: any) => i.payment_method === paymentMethodFilter);
+    }
+    if (statusFilter && statusFilter !== 'all') {
+      filtered = filtered.filter((i: any) => i.invoice_status === statusFilter);
+    }
+    if (search) {
+      filtered = filtered.filter(
+        (i: any) =>
+          String(i.invoice_number || '').toLowerCase().includes(search) ||
+          String(i.order_number || '').toLowerCase().includes(search) ||
+          String(i.buyer_snapshot?.full_name || '').toLowerCase().includes(search)
+      );
+    }
+
+    return res.json({
+      schemaMissing,
+      config,
+      states: INDIAN_GST_STATES,
+      summary,
+      invoices: filtered,
+      pendingOrders,
+    });
+  });
+
+  router.post('/gst/invoices/:orderId/generate', async (req: AdminAuthedRequest, res: Response) => {
+    const orderId = sanitizeText(req.params.orderId, 64);
+    if (!UUID_RE.test(orderId)) return res.status(400).json({ error: 'Invalid order ID.' });
+
+    const genRes = await ensureGstInvoiceForOrder({
+      orderId,
+      triggerEvent: 'admin_manual',
+      allowPendingPlaceholder: false,
+    });
+
+    if (!genRes.ok || !genRes.invoice) {
+      return res.status(genRes.statusCode).json({
+        error: genRes.error || 'Unable to generate GST tax invoice.',
+        pendingConfig: genRes.pendingConfig,
+        configErrors: genRes.configErrors,
+      });
+    }
+
+    if (!genRes.alreadyExisted) {
+      await logAdminActivity(
+        req.accessToken!,
+        req.userId!,
+        'issue_gst_invoice',
+        'order',
+        orderId,
+        {
+          invoice_number: genRes.invoice.invoice_number,
+          order_number: genRes.invoice.order_number,
+          grand_total: genRes.invoice.grand_total,
+        },
+        req.ip
+      );
+    }
+
+    return res.status(genRes.alreadyExisted ? 200 : 201).json({
+      invoice: genRes.invoice,
+      alreadyExisted: Boolean(genRes.alreadyExisted),
+    });
+  });
+
+  router.post('/gst/invoices/:orderId/cancel', async (req: AdminAuthedRequest, res: Response) => {
+    const orderId = sanitizeText(req.params.orderId, 64);
+    if (!UUID_RE.test(orderId)) return res.status(400).json({ error: 'Invalid order ID.' });
+
+    const reason = sanitizeText(req.body?.reason, 240);
+    const issueCreditNote = req.body?.issueCreditNote !== false;
+    if (!reason || reason.length < 4) {
+      return res.status(400).json({ error: 'Provide a clear cancellation / credit note reason (min 4 characters).' });
+    }
+
+    const serviceClient = createServiceSupabaseClient();
+    if (!serviceClient) return res.status(503).json({ error: 'Supabase unavailable.' });
+
+    const existing = await fetchGstInvoiceForOrder(serviceClient, orderId);
+    if (!existing || existing.invoice_status === 'pending_gst_config') {
+      return res.status(404).json({ error: 'No issued GST invoice found for this order.' });
+    }
+    if (existing.invoice_status !== 'issued') {
+      return res.status(400).json({ error: `Invoice is already marked "${existing.invoice_status}".` });
+    }
+
+    await recordInvoiceCancellationOrCreditNote({
+      orderId,
+      reason,
+      issueCreditNote,
+    });
+
+    await logAdminActivity(
+      req.accessToken!,
+      req.userId!,
+      issueCreditNote ? 'issue_gst_credit_note' : 'cancel_gst_invoice',
+      'order',
+      orderId,
+      {
+        invoice_number: existing.invoice_number,
+        reason,
+        issue_credit_note: issueCreditNote,
+      },
+      req.ip
+    );
+
+    const updatedInv = await fetchGstInvoiceForOrder(serviceClient, orderId);
+    return res.json({ invoice: updatedInv ? enrichInvoiceAccess(updatedInv) : null });
+  });
+
+  router.get('/gst/invoices/:orderId/pdf', async (req: AdminAuthedRequest, res: Response) => {
+    const orderId = sanitizeText(req.params.orderId, 64);
+    if (!UUID_RE.test(orderId)) return res.status(400).json({ error: 'Invalid order ID.' });
+
+    const isDownload = req.query.download === '1';
+    const serviceClient = createServiceSupabaseClient();
+    if (!serviceClient) return res.status(503).json({ error: 'Supabase unavailable.' });
+
+    const [{ data: order }, inv] = await Promise.all([
+      serviceClient
+        .from('orders')
+        .select('id, order_number, status, payment_method, payment_status')
+        .eq('id', orderId)
+        .maybeSingle(),
+      fetchGstInvoiceForOrder(serviceClient, orderId),
+    ]);
+
+    if (!order || !inv || inv.invoice_status === 'pending_gst_config') {
+      return res.status(404).json({ error: 'Issued GST tax invoice not found for this order.' });
+    }
+
+    const pdfBuf = await generateGstInvoicePdfBuffer(enrichInvoiceAccess(inv, order));
+    const safeFilename = String(inv.invoice_number || order.order_number).replace(/[^A-Za-z0-9-_]/g, '_');
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader(
+      'Content-Disposition',
+      `${isDownload ? 'attachment' : 'inline'}; filename="VexoKart-Invoice-${safeFilename}.pdf"`
+    );
+    return res.send(pdfBuf);
+  });
+
+  // 14. STOREFRONT BANNERS MANAGEMENT
+  router.get('/banners', async (req: AdminAuthedRequest, res: Response) => {
+    const userClient = createUserSupabaseClient(req.accessToken!);
+    if (!userClient) return res.status(503).json({ error: 'Supabase unavailable.' });
+
+    const { data, error } = await userClient
+      .from('banners')
+      .select('*')
+      .order('sort_order', { ascending: true })
+      .order('created_at', { ascending: false });
+
+    if (error) return res.status(400).json({ error: error.message });
+    return res.json({ banners: data ?? [] });
+  });
+
+  router.post('/banners', async (req: AdminAuthedRequest, res: Response) => {
+    const userClient = createUserSupabaseClient(req.accessToken!);
+    if (!userClient) return res.status(503).json({ error: 'Supabase unavailable.' });
+
+    const title = sanitizeText(req.body?.title, 120);
+    const subtitle = sanitizeText(req.body?.subtitle, 220) || null;
+    const imageUrl = sanitizeText(req.body?.imageUrl, 500);
+    const targetUrl = sanitizeText(req.body?.targetUrl, 240) || null;
+    const placement = ['hero', 'mid', 'promo'].includes(req.body?.placement) ? req.body.placement : 'hero';
+    const sortOrder = Number(req.body?.sortOrder ?? 0) || 0;
+    const isActive = req.body?.isActive !== false;
+
+    if (!title || title.length < 2) {
+      return res.status(400).json({ error: 'Banner title is required.' });
+    }
+    if (!imageUrl || (!imageUrl.startsWith('/src/assets/') && !imageUrl.startsWith('/assets/') && !isSafeHttpUrl(imageUrl))) {
+      return res.status(400).json({ error: 'Valid banner image URL is required.' });
+    }
+
+    const { data, error } = await userClient
+      .from('banners')
+      .insert({
+        title,
+        subtitle,
+        image_url: imageUrl,
+        target_url: targetUrl,
+        placement,
+        sort_order: sortOrder,
+        is_active: isActive,
+      })
+      .select('*')
+      .single();
+
+    if (error) return res.status(400).json({ error: error.message });
+    await logAdminActivity(req.accessToken!, req.userId!, 'create_banner', 'banner', data.id, { title }, req.ip);
+    return res.status(201).json({ banner: data });
+  });
+
+  router.patch('/banners/:id', async (req: AdminAuthedRequest, res: Response) => {
+    const id = sanitizeText(req.params.id, 64);
+    if (!UUID_RE.test(id)) return res.status(400).json({ error: 'Invalid banner ID.' });
+
+    const userClient = createUserSupabaseClient(req.accessToken!);
+    if (!userClient) return res.status(503).json({ error: 'Supabase unavailable.' });
+
+    const updates: Record<string, unknown> = {};
+    if (req.body?.isActive !== undefined) updates.is_active = Boolean(req.body.isActive);
+    if (req.body?.title !== undefined) updates.title = sanitizeText(req.body.title, 120);
+    if (req.body?.subtitle !== undefined) updates.subtitle = sanitizeText(req.body.subtitle, 220) || null;
+    if (req.body?.sortOrder !== undefined) updates.sort_order = Number(req.body.sortOrder) || 0;
+
+    const { data, error } = await userClient
+      .from('banners')
+      .update(updates)
+      .eq('id', id)
+      .select('*')
+      .single();
+
+    if (error) return res.status(400).json({ error: error.message });
+    return res.json({ banner: data });
+  });
+
+  router.delete('/banners/:id', async (req: AdminAuthedRequest, res: Response) => {
+    const id = sanitizeText(req.params.id, 64);
+    if (!UUID_RE.test(id)) return res.status(400).json({ error: 'Invalid banner ID.' });
+
+    const userClient = createUserSupabaseClient(req.accessToken!);
+    if (!userClient) return res.status(503).json({ error: 'Supabase unavailable.' });
+
+    const { error } = await userClient.from('banners').delete().eq('id', id);
+    if (error) return res.status(400).json({ error: error.message });
+    return res.json({ ok: true });
   });
 
   return router;
